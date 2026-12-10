@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine3.25 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine3.25 AS builder
 
 ENV GOSUMDB=off
 
