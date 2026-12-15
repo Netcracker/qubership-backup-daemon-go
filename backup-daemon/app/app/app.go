@@ -198,8 +198,8 @@ func (a *App) Run() {
 		cfg.S3Enabled, l,
 	)
 
-	incrDaemon := controller.NewBackupDaemon(
-		incrStorageRepo, dbRepo, taskPool, legacyClient, incrExecutor,
+	incrDaemon := controller.NewIncrementalBackupDaemon(
+		incrStorageRepo, fullStorageRepo, dbRepo, taskPool, legacyClient, incrExecutor,
 		incrCfg.S3Enabled, l,
 	)
 

@@ -697,6 +697,54 @@ func TestListBackupByVaultHandler(t *testing.T) {
 	}
 }
 
+func TestListBackupsHandler_RoutesByProcType(t *testing.T) {
+	testCases := []struct {
+		name         string
+		url          string
+		incremental  bool
+		expectedBody string
+	}{
+		{name: "full list", url: "/listbackups", expectedBody: `["full1"]`},
+		{name: "incremental list", url: "/incremental/listbackups", incremental: true, expectedBody: `["inc1"]`},
+		{name: "full vault", url: "/listbackups/full1", expectedBody: `{"id":"full1"}`},
+		{name: "incremental vault", url: "/incremental/listbackups/inc1", incremental: true, expectedBody: `{"id":"inc1"}`},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			fullMock := NewMockBackupDaemonUseCase(ctrl)
+			incrMock := NewMockBackupDaemonUseCase(ctrl)
+			target, id, procType := fullMock, "full1", controller.FULL
+			if tc.incremental {
+				target, id, procType = incrMock, "inc1", controller.INCREMENTAL
+			}
+			target.EXPECT().ListBackups(gomock.Any(), procType).Return([]string{id}, nil).AnyTimes()
+			target.EXPECT().ListBackup(gomock.Any(), procType, id).Return(map[string]interface{}{"id": id}, nil).AnyTimes()
+
+			handler := NewEndpointHandler(fullMock, incrMock, zap.NewNop().Sugar())
+			r := gin.New()
+			r.GET("/listbackups", handler.ListBackups)
+			r.GET("/listbackups/:vault", handler.ListBackupByVault)
+			r.GET("/incremental/listbackups", handler.ListBackups)
+			r.GET("/incremental/listbackups/:vault", handler.ListBackupByVault)
+
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.url, nil))
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("expected status 200, got %d; body: %s", w.Code, w.Body.String())
+			}
+			if got := strings.TrimSpace(w.Body.String()); got != tc.expectedBody {
+				t.Fatalf("expected body %s, got %s", tc.expectedBody, got)
+			}
+		})
+	}
+}
+
 func TestHealth(t *testing.T) {
 	testCases := []struct {
 		name               string

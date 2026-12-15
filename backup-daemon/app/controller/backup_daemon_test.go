@@ -140,6 +140,94 @@ func TestEnqueueBackup_DBUpdateFails(t *testing.T) {
 	}
 }
 
+func TestEnqueueBackup_IncrementalUsesFullBackupAsBase(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	bd, incrRepo, dbRepo, taskPool, _, _ := newTestBackupDaemon(t, ctrl, false)
+	fullRepo := repo.NewMockStorageRepository(ctrl)
+	bd.fullStorageRepo = fullRepo
+
+	incrRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{}, nil)
+	fullRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{"1735689600000", "1735776000000"}, nil)
+	incrRepo.EXPECT().OpenVault(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(entity.Vault{Folder: "/storage/inc/20250103T000000"}, nil)
+	dbRepo.EXPECT().UpdateJob(gomock.Any(), gomock.Any()).Return(nil)
+	taskPool.EXPECT().EnqueueTask(gomock.Any()).Do(func(task tasks.Task) {
+		if got := task.CustomVars["start_ts"]; got != "1735776000000" {
+			t.Errorf("expected start_ts of latest full backup '1735776000000', got '%s'", got)
+		}
+	})
+
+	if _, err := bd.EnqueueBackup(context.Background(), entity.BackupRequest{ProcType: INCREMENTAL}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestEnqueueBackup_IncrementalPrefersLatestOfFullAndIncremental(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	bd, incrRepo, dbRepo, taskPool, _, _ := newTestBackupDaemon(t, ctrl, false)
+	fullRepo := repo.NewMockStorageRepository(ctrl)
+	bd.fullStorageRepo = fullRepo
+
+	incrRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{"1735862400000"}, nil)
+	fullRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{"1735776000000"}, nil)
+	incrRepo.EXPECT().OpenVault(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(entity.Vault{Folder: "/storage/inc/20250104T000000"}, nil)
+	dbRepo.EXPECT().UpdateJob(gomock.Any(), gomock.Any()).Return(nil)
+	taskPool.EXPECT().EnqueueTask(gomock.Any()).Do(func(task tasks.Task) {
+		if got := task.CustomVars["start_ts"]; got != "1735862400000" {
+			t.Errorf("expected start_ts of latest incremental backup '1735862400000', got '%s'", got)
+		}
+	})
+
+	if _, err := bd.EnqueueBackup(context.Background(), entity.BackupRequest{ProcType: INCREMENTAL}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestEnqueueBackup_IncrementalExternalPathListsFullStorage(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	bd, incrRepo, dbRepo, taskPool, _, _ := newTestBackupDaemon(t, ctrl, false)
+	fullRepo := repo.NewMockStorageRepository(ctrl)
+	bd.fullStorageRepo = fullRepo
+
+	fullRepo.EXPECT().ListVaultNames(true, repo.FULL, "ext/path").Return([]string{"1735776000000"}, nil)
+	incrRepo.EXPECT().OpenVault(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(entity.Vault{Folder: "/external/ext/path/20250104T000000"}, nil)
+	dbRepo.EXPECT().UpdateJob(gomock.Any(), gomock.Any()).Return(nil)
+	taskPool.EXPECT().EnqueueTask(gomock.Any()).Do(func(task tasks.Task) {
+		if got := task.CustomVars["start_ts"]; got != "1735776000000" {
+			t.Errorf("expected start_ts '1735776000000', got '%s'", got)
+		}
+	})
+
+	if _, err := bd.EnqueueBackup(context.Background(), entity.BackupRequest{ProcType: INCREMENTAL, ExternalBackupPath: "ext/path"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestEnqueueBackup_IncrementalWithoutAnyBackupFails(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	bd, incrRepo, _, _, _, _ := newTestBackupDaemon(t, ctrl, false)
+	fullRepo := repo.NewMockStorageRepository(ctrl)
+	bd.fullStorageRepo = fullRepo
+
+	incrRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{}, nil)
+	fullRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{}, nil)
+
+	_, err := bd.EnqueueBackup(context.Background(), entity.BackupRequest{ProcType: INCREMENTAL})
+	if !errors.Is(err, ErrIllegalState) {
+		t.Fatalf("expected ErrIllegalState, got %v", err)
+	}
+}
+
 // --- GetJobStatus tests ---
 
 func TestGetJobStatus_Successful(t *testing.T) {

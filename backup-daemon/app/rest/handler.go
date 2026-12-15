@@ -274,7 +274,13 @@ func (h *EndpointHandler) JobStatus(ctx *gin.Context) {
 
 func (h *EndpointHandler) ListBackups(ctx *gin.Context) {
 	procType := getProcType(ctx.Request.URL.Path)
-	backups, err := h.fullBackup.ListBackups(ctx, procType)
+	var backups []string
+	var err error
+	if procType == controller.INCREMENTAL {
+		backups, err = h.incBackup.ListBackups(ctx, procType)
+	} else {
+		backups, err = h.fullBackup.ListBackups(ctx, procType)
+	}
 	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -293,7 +299,13 @@ func (h *EndpointHandler) ListBackupByVault(ctx *gin.Context) {
 	}
 	procType := getProcType(ctx.Request.URL.Path)
 
-	result, err := h.fullBackup.ListBackup(ctx, procType, vault)
+	var result map[string]interface{}
+	var err error
+	if procType == controller.INCREMENTAL {
+		result, err = h.incBackup.ListBackup(ctx, procType, vault)
+	} else {
+		result, err = h.fullBackup.ListBackup(ctx, procType, vault)
+	}
 	if err != nil {
 		h.logger.Errorf("failed to list backup by vault: %v", err)
 		if strings.Contains(err.Error(), "not found") {

@@ -67,7 +67,10 @@ type restoreVaultResult struct {
 }
 
 type BackupDaemon struct {
-	storageRepo         repo.StorageRepository
+	storageRepo repo.StorageRepository
+	// fullStorageRepo holds full backups; for the incremental daemon it differs
+	// from storageRepo and is consulted to find the base for an incremental backup.
+	fullStorageRepo     repo.StorageRepository
 	dbRepo              repo.DBRepository
 	taskPool            tasks.TaskPoolRepository
 	s3Client            utils.S3ClientRepository
@@ -81,17 +84,57 @@ type BackupDaemon struct {
 func NewBackupDaemon(storageRepo repo.StorageRepository, dbRepo repo.DBRepository,
 	taskPool tasks.TaskPoolRepository, s3Client utils.S3ClientRepository, executor tasks.CommandExecutor,
 	s3Enable bool, logger *zap.SugaredLogger) BackupDaemonUseCase {
+	return NewIncrementalBackupDaemon(storageRepo, storageRepo, dbRepo, taskPool, s3Client, executor, s3Enable, logger)
+}
+
+// NewIncrementalBackupDaemon creates a daemon whose own backups live in storageRepo
+// while full backups live in fullStorageRepo.
+func NewIncrementalBackupDaemon(storageRepo repo.StorageRepository, fullStorageRepo repo.StorageRepository,
+	dbRepo repo.DBRepository, taskPool tasks.TaskPoolRepository, s3Client utils.S3ClientRepository,
+	executor tasks.CommandExecutor, s3Enable bool, logger *zap.SugaredLogger) BackupDaemonUseCase {
 	d := &BackupDaemon{
-		storageRepo: storageRepo,
-		dbRepo:      dbRepo,
-		taskPool:    taskPool,
-		s3Client:    s3Client,
-		executor:    executor,
-		s3Enable:    s3Enable,
-		logger:      logger,
+		storageRepo:     storageRepo,
+		fullStorageRepo: fullStorageRepo,
+		dbRepo:          dbRepo,
+		taskPool:        taskPool,
+		s3Client:        s3Client,
+		executor:        executor,
+		s3Enable:        s3Enable,
+		logger:          logger,
 	}
 	d.resolveRestoreVault = d.resolveRestoreVaultDefault
 	return d
+}
+
+func (b *BackupDaemon) fullRepo() repo.StorageRepository {
+	if b.fullStorageRepo != nil {
+		return b.fullStorageRepo
+	}
+	return b.storageRepo
+}
+
+// listIncrementalBaseTS returns timestamps of all backups an incremental backup can be based on.
+func (b *BackupDaemon) listIncrementalBaseTS(externalBackupPath string, dirType string) ([]string, error) {
+	if len(externalBackupPath) > 0 {
+		ts, err := b.fullRepo().ListVaultNames(true, dirType, externalBackupPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to list %s backup err: %w", dirType, err)
+		}
+		return ts, nil
+	}
+
+	ts, err := b.storageRepo.ListVaultNames(true, repo.ALL, "")
+	if err != nil {
+		return nil, fmt.Errorf("failed to list all backup err: %w", err)
+	}
+	if full := b.fullRepo(); full != b.storageRepo {
+		fullTS, err := full.ListVaultNames(true, repo.ALL, "")
+		if err != nil {
+			return nil, fmt.Errorf("failed to list full backup err: %w", err)
+		}
+		ts = append(ts, fullTS...)
+	}
+	return ts, nil
 }
 
 func (b *BackupDaemon) resolveS3Client(storageName string) (utils.S3ClientRepository, error) {
@@ -237,26 +280,16 @@ func (b *BackupDaemon) EnqueueBackup(ctx context.Context, request entity.BackupR
 	var commonTS []string
 	var err error
 	if request.ProcType == INCREMENTAL {
-		if request.CustomVars == nil {
-			request.CustomVars = make(map[string]string)
-		}
-
-		if len(request.ExternalBackupPath) == 0 {
-			commonTS, err = b.storageRepo.ListVaultNames(true, repo.ALL, "")
-			if err != nil {
-				return entity.BackupResponse{}, fmt.Errorf("failed to list all backup err: %w", err)
-			}
-		} else {
-			commonTS, err = b.storageRepo.ListVaultNames(false, dirType, "")
-			if err != nil {
-				return entity.BackupResponse{}, fmt.Errorf("failed to list %s backup err: %w", dirType, err)
-			}
+		commonTS, err = b.listIncrementalBaseTS(request.ExternalBackupPath, dirType)
+		if err != nil {
+			return entity.BackupResponse{}, err
 		}
 	}
 
-	// TODO change it can be done in sql
 	sort.Slice(commonTS, func(i, j int) bool {
-		return commonTS[i] > commonTS[j]
+		ti, _ := strconv.ParseInt(commonTS[i], 10, 64)
+		tj, _ := strconv.ParseInt(commonTS[j], 10, 64)
+		return ti > tj
 	})
 
 	if request.CustomVars == nil {
