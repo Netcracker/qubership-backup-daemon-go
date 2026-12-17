@@ -117,6 +117,17 @@ func (b *BackupDaemon) fullRepo() repo.StorageRepository {
 	return b.storageRepo
 }
 
+func (b *BackupDaemon) backupSucceeded(ctx context.Context, vaultID string) (bool, error) {
+	job, err := b.dbRepo.SelectEverything(ctx, vaultID)
+	if errors.Is(err, repo.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to check backup status: %w", err)
+	}
+	return job.Status == "Successful", nil
+}
+
 // listIncrementalBaseTS returns the latest successful backup timestamp per storage.
 func (b *BackupDaemon) listIncrementalBaseTS(ctx context.Context, externalBackupPath string, dirType string) ([]string, error) {
 	full := b.fullRepo()
@@ -135,14 +146,11 @@ func (b *BackupDaemon) listIncrementalBaseTS(ctx context.Context, externalBackup
 			return nil, fmt.Errorf("failed to list %s backup err: %w", dirType, err)
 		}
 		for i := len(vaults) - 1; i >= 0; i-- {
-			job, err := b.dbRepo.SelectEverything(ctx, filepath.Base(vaults[i].Folder))
-			if errors.Is(err, repo.ErrNotFound) {
-				continue
-			}
+			ok, err := b.backupSucceeded(ctx, filepath.Base(vaults[i].Folder))
 			if err != nil {
-				return nil, fmt.Errorf("failed to check backup status: %w", err)
+				return nil, err
 			}
-			if job.Status == "Successful" {
+			if ok {
 				ts = append(ts, strconv.FormatInt(vaults[i].TimeStamp, 10))
 				break
 			}
@@ -573,14 +581,21 @@ func (b *BackupDaemon) SetIncrementalDaemon(incremental *BackupDaemon) {
 	b.incremental = incremental
 }
 
-// nextFullTS returns the timestamp of the first full backup after ts, or 0 if there is none.
-func (b *BackupDaemon) nextFullTS(ts int64) (int64, error) {
+
+func (b *BackupDaemon) nextFullTS(ctx context.Context, ts int64) (int64, error) {
 	vaults, err := b.storageRepo.List(repo.FULL, "")
 	if err != nil && !errors.Is(err, repo.ErrNoVaults) {
 		return 0, fmt.Errorf("failed to list full backups: %w", err)
 	}
 	for _, v := range vaults {
-		if v.TimeStamp > ts {
+		if v.TimeStamp <= ts {
+			continue
+		}
+		ok, err := b.backupSucceeded(ctx, filepath.Base(v.Folder))
+		if err != nil {
+			return 0, err
+		}
+		if ok {
 			return v.TimeStamp, nil
 		}
 	}
@@ -633,14 +648,20 @@ func (b *BackupDaemon) EvictVault(ctx context.Context, vaultObject entity.Vault)
 		return fmt.Errorf("backup vault %s is locked: %w", id, ErrVaultLocked)
 	}
 	if b.incremental != nil && !vaultObject.IsGranular {
-		nextTS, err := b.nextFullTS(vaultObject.TimeStamp)
+		succeeded, err := b.backupSucceeded(ctx, id)
 		if err != nil {
 			return err
 		}
-		b.incremental.chainMu.Lock()
-		defer b.incremental.chainMu.Unlock()
-		if err := b.incremental.removeDependents(ctx, vaultObject.TimeStamp, nextTS); err != nil {
-			return err
+		if succeeded {
+			nextTS, err := b.nextFullTS(ctx, vaultObject.TimeStamp)
+			if err != nil {
+				return err
+			}
+			b.incremental.chainMu.Lock()
+			defer b.incremental.chainMu.Unlock()
+			if err := b.incremental.removeDependents(ctx, vaultObject.TimeStamp, nextTS); err != nil {
+				return err
+			}
 		}
 	}
 
