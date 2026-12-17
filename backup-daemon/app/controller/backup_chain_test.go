@@ -138,7 +138,7 @@ func TestFullBackupDeletion_UnsuccessfulFullIsNotABoundary(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer conn.Close()
+			t.Cleanup(func() { _ = conn.Close() })
 			jobs := repo.NewDBRepo(conn)
 			log := zap.NewNop().Sugar()
 			full := repo.NewStorageRepo(filepath.Join(root, "full"), "", "", false)
