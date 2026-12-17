@@ -869,6 +869,40 @@ func TestEviction_countBased_keepN(t *testing.T) {
 // TestPerformEviction_DirectoryLifecycle verifies that PerformEviction deletes
 // the correct directories on disk for each backup type, while keeping directories
 // that should survive based on the eviction policy or a .evictlock marker.
+func TestPerformEviction_DeletesNewestFirst(t *testing.T) {
+	root := t.TempDir()
+	storageRoot := filepath.Join(root, "storage")
+	evictLog := filepath.Join(root, "evict.log")
+	script := filepath.Join(root, "evict.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nbasename \"$1\" >> "+evictLog+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"20240101T000000", "20240102T000000", "20240103T000000"} {
+		if err := os.MkdirAll(filepath.Join(storageRoot, id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// "0/1y" keeps only the newest backup of each year; obsolete vaults come out of
+	// the grouping oldest first.
+	ex, err := NewExecutor(script+" {{.data_folder}}", "", "", "", map[string]string{}, "-d", "-m",
+		repo.NewStorageRepo(storageRoot, "", "", false), &noopDBRepo{}, "0/1y", "", zap.NewNop().Sugar(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ex.PerformEviction(context.Background()); err != nil {
+		t.Fatalf("PerformEviction: %v", err)
+	}
+
+	got, err := os.ReadFile(evictLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "20240102T000000\n20240101T000000\n"; string(got) != want {
+		t.Fatalf("unexpected deletion order:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestPerformEviction_DirectoryLifecycle(t *testing.T) {
 	newExecutor := func(t *testing.T, storageRepo repo.StorageRepository, fullPolicy, granularPolicy string) CommandExecutor {
 		t.Helper()
