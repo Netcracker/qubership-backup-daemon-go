@@ -148,8 +148,13 @@ func TestEnqueueBackup_IncrementalUsesFullBackupAsBase(t *testing.T) {
 	fullRepo := repo.NewMockStorageRepository(ctrl)
 	bd.fullStorageRepo = fullRepo
 
-	incrRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{}, nil)
-	fullRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{"1735689600000", "1735776000000"}, nil)
+	incrRepo.EXPECT().List(repo.FULL, "").Return(nil, repo.ErrNoVaults)
+	fullRepo.EXPECT().List(repo.FULL, "").Return([]entity.Vault{
+		{Folder: "/storage/20250102T000000", TimeStamp: 1735776000000},
+		{Folder: "/storage/20250103T000000", TimeStamp: 1735862400000},
+	}, nil)
+	dbRepo.EXPECT().SelectEverything(gomock.Any(), "20250103T000000").Return(entity.Job{Status: "Failed"}, nil)
+	dbRepo.EXPECT().SelectEverything(gomock.Any(), "20250102T000000").Return(entity.Job{Status: "Successful"}, nil)
 	incrRepo.EXPECT().OpenVault(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(entity.Vault{Folder: "/storage/inc/20250103T000000"}, nil)
 	dbRepo.EXPECT().UpdateJob(gomock.Any(), gomock.Any()).Return(nil)
@@ -172,8 +177,10 @@ func TestEnqueueBackup_IncrementalPrefersLatestOfFullAndIncremental(t *testing.T
 	fullRepo := repo.NewMockStorageRepository(ctrl)
 	bd.fullStorageRepo = fullRepo
 
-	incrRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{"1735862400000"}, nil)
-	fullRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{"1735776000000"}, nil)
+	incrRepo.EXPECT().List(repo.FULL, "").Return([]entity.Vault{{Folder: "/inc/new", TimeStamp: 1735862400000}}, nil)
+	fullRepo.EXPECT().List(repo.FULL, "").Return([]entity.Vault{{Folder: "/full/old", TimeStamp: 1735776000000}}, nil)
+	dbRepo.EXPECT().SelectEverything(gomock.Any(), "old").Return(entity.Job{Status: "Successful"}, nil)
+	dbRepo.EXPECT().SelectEverything(gomock.Any(), "new").Return(entity.Job{Status: "Successful"}, nil)
 	incrRepo.EXPECT().OpenVault(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(entity.Vault{Folder: "/storage/inc/20250104T000000"}, nil)
 	dbRepo.EXPECT().UpdateJob(gomock.Any(), gomock.Any()).Return(nil)
@@ -196,7 +203,8 @@ func TestEnqueueBackup_IncrementalExternalPathListsFullStorage(t *testing.T) {
 	fullRepo := repo.NewMockStorageRepository(ctrl)
 	bd.fullStorageRepo = fullRepo
 
-	fullRepo.EXPECT().ListVaultNames(true, repo.FULL, "ext/path").Return([]string{"1735776000000"}, nil)
+	fullRepo.EXPECT().List(repo.FULL, "ext/path").Return([]entity.Vault{{Folder: "/external/ext/path/base", TimeStamp: 1735776000000}}, nil)
+	dbRepo.EXPECT().SelectEverything(gomock.Any(), "base").Return(entity.Job{Status: "Successful"}, nil)
 	incrRepo.EXPECT().OpenVault(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(entity.Vault{Folder: "/external/ext/path/20250104T000000"}, nil)
 	dbRepo.EXPECT().UpdateJob(gomock.Any(), gomock.Any()).Return(nil)
@@ -219,8 +227,8 @@ func TestEnqueueBackup_IncrementalWithoutAnyBackupFails(t *testing.T) {
 	fullRepo := repo.NewMockStorageRepository(ctrl)
 	bd.fullStorageRepo = fullRepo
 
-	incrRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{}, nil)
-	fullRepo.EXPECT().ListVaultNames(true, repo.ALL, "").Return([]string{}, nil)
+	incrRepo.EXPECT().List(repo.FULL, "").Return(nil, nil)
+	fullRepo.EXPECT().List(repo.FULL, "").Return(nil, nil)
 
 	_, err := bd.EnqueueBackup(context.Background(), entity.BackupRequest{ProcType: INCREMENTAL})
 	if !errors.Is(err, ErrIllegalState) {

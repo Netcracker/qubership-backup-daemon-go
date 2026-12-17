@@ -58,6 +58,7 @@ type Executor struct {
 	dbmapKey               string
 	storageRepo            repo.StorageRepository
 	dbRepo                 repo.DBRepository
+	removeVault            func(context.Context, entity.Vault) error
 	evictionPolicy         string
 	granularEvictionPolicy string
 	rules                  map[string][]Rule
@@ -65,7 +66,7 @@ type Executor struct {
 	logger                 *zap.SugaredLogger
 }
 
-func NewExecutor(evictCmdTemplate string, backupCmdTemplate string, restoreCmdTemplate string, dbListCmdTemplate string, customVars map[string]string, databasesKey string, dbmapKey string, storageRepo repo.StorageRepository, dbRepo repo.DBRepository, evictionPolicy string, granularEvictionPolicy string, logger *zap.SugaredLogger, markerSetCmdTemplate string, markerGetCmdTemplate string) (CommandExecutor, error) {
+func NewExecutor(evictCmdTemplate string, backupCmdTemplate string, restoreCmdTemplate string, dbListCmdTemplate string, customVars map[string]string, databasesKey string, dbmapKey string, storageRepo repo.StorageRepository, dbRepo repo.DBRepository, evictionPolicy string, granularEvictionPolicy string, logger *zap.SugaredLogger, markerSetCmdTemplate string, markerGetCmdTemplate string) (*Executor, error) {
 	rules := map[string][]Rule{}
 	if evictionPolicy != "" {
 		full, err := parseRules(evictionPolicy)
@@ -101,6 +102,10 @@ func NewExecutor(evictCmdTemplate string, backupCmdTemplate string, restoreCmdTe
 		rules:                  rules,
 		evictionMu:             &sync.RWMutex{},
 	}, nil
+}
+
+func (e *Executor) SetVaultRemover(remove func(context.Context, entity.Vault) error) {
+	e.removeVault = remove
 }
 
 func (e *Executor) ExecuteEvictCmd(vaultFolder string) error {
@@ -386,6 +391,7 @@ func (e *Executor) processCmd(cmdTemplate string, vaultFolder string, dbs []enti
 
 	cmdOptions := map[string]string{
 		"data_folder": vaultFolder,
+		"start_ts":    customVariables["start_ts"],
 		"dbs":         "",
 		"dbmap":       "",
 	}
@@ -544,6 +550,12 @@ func (e *Executor) PerformEviction(ctx context.Context) error {
 	}
 
 	for _, obsoleteVault := range obsoleteVaults {
+		if e.removeVault != nil {
+			if err := e.removeVault(ctx, obsoleteVault); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := e.ExecuteEvictCmd(obsoleteVault.Folder); err != nil {
 			return fmt.Errorf("failed to execute evict command for %s: %w", obsoleteVault.Folder, err)
 		}
