@@ -198,10 +198,12 @@ func (a *App) Run() {
 		cfg.S3Enabled, l,
 	)
 
-	incrDaemon := controller.NewBackupDaemon(
-		incrStorageRepo, dbRepo, taskPool, legacyClient, incrExecutor,
+	incrDaemon := controller.NewIncrementalBackupDaemon(
+		incrStorageRepo, fullStorageRepo, dbRepo, taskPool, legacyClient, incrExecutor,
 		incrCfg.S3Enabled, l,
 	)
+	fullDaemon.SetIncrementalDaemon(incrDaemon)
+	fullExecutor.SetVaultRemover(fullDaemon.EvictVault)
 
 	var endpointHandlerV2 *rest.EndpointHandlerV2
 	if s3Registry != nil {
@@ -213,8 +215,12 @@ func (a *App) Run() {
 	}
 
 	scheduledDBs := parseScheduledDBs(cfg.ScheduledDBs)
-	scheduler := controller.NewScheduler(ctx, l, cfg.Schedule, cfg.GranularSchedule, cfg.IncrementalSchedule, scheduledDBs, fullCustomVars)
+	scheduler := controller.NewScheduler(ctx, l, cfg.Schedule, cfg.GranularSchedule, "", scheduledDBs, fullCustomVars)
 	scheduler.SetBackupDaemon(fullDaemon)
+	if cfg.IncrementalSchedule != "" {
+		incrScheduler := controller.NewScheduler(ctx, l, "", "", cfg.IncrementalSchedule, nil, incrCustomVars)
+		incrScheduler.SetBackupDaemon(incrDaemon)
+	}
 
 	serverPort := cfg.Port
 	var certPath string

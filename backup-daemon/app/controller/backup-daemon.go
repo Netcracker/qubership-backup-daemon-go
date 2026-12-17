@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Netcracker/qubership-backup-daemon-go/backup-daemon/app/tasks"
@@ -67,7 +69,12 @@ type restoreVaultResult struct {
 }
 
 type BackupDaemon struct {
-	storageRepo         repo.StorageRepository
+	storageRepo repo.StorageRepository
+	// fullStorageRepo holds full backups; for the incremental daemon it differs
+	// from storageRepo and is consulted to find the base for an incremental backup.
+	fullStorageRepo     repo.StorageRepository
+	incremental         *BackupDaemon
+	chainMu             sync.Mutex
 	dbRepo              repo.DBRepository
 	taskPool            tasks.TaskPoolRepository
 	s3Client            utils.S3ClientRepository
@@ -80,18 +87,76 @@ type BackupDaemon struct {
 
 func NewBackupDaemon(storageRepo repo.StorageRepository, dbRepo repo.DBRepository,
 	taskPool tasks.TaskPoolRepository, s3Client utils.S3ClientRepository, executor tasks.CommandExecutor,
-	s3Enable bool, logger *zap.SugaredLogger) BackupDaemonUseCase {
+	s3Enable bool, logger *zap.SugaredLogger) *BackupDaemon {
+	return NewIncrementalBackupDaemon(storageRepo, storageRepo, dbRepo, taskPool, s3Client, executor, s3Enable, logger)
+}
+
+// NewIncrementalBackupDaemon creates a daemon whose own backups live in storageRepo
+// while full backups live in fullStorageRepo.
+func NewIncrementalBackupDaemon(storageRepo repo.StorageRepository, fullStorageRepo repo.StorageRepository,
+	dbRepo repo.DBRepository, taskPool tasks.TaskPoolRepository, s3Client utils.S3ClientRepository,
+	executor tasks.CommandExecutor, s3Enable bool, logger *zap.SugaredLogger) *BackupDaemon {
 	d := &BackupDaemon{
-		storageRepo: storageRepo,
-		dbRepo:      dbRepo,
-		taskPool:    taskPool,
-		s3Client:    s3Client,
-		executor:    executor,
-		s3Enable:    s3Enable,
-		logger:      logger,
+		storageRepo:     storageRepo,
+		fullStorageRepo: fullStorageRepo,
+		dbRepo:          dbRepo,
+		taskPool:        taskPool,
+		s3Client:        s3Client,
+		executor:        executor,
+		s3Enable:        s3Enable,
+		logger:          logger,
 	}
 	d.resolveRestoreVault = d.resolveRestoreVaultDefault
 	return d
+}
+
+func (b *BackupDaemon) fullRepo() repo.StorageRepository {
+	if b.fullStorageRepo != nil {
+		return b.fullStorageRepo
+	}
+	return b.storageRepo
+}
+
+func (b *BackupDaemon) backupSucceeded(ctx context.Context, vaultID string) (bool, error) {
+	job, err := b.dbRepo.SelectEverything(ctx, vaultID)
+	if errors.Is(err, repo.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to check backup status: %w", err)
+	}
+	return job.Status == "Successful", nil
+}
+
+// listIncrementalBaseTS returns the latest successful backup timestamp per storage.
+func (b *BackupDaemon) listIncrementalBaseTS(ctx context.Context, externalBackupPath string, dirType string) ([]string, error) {
+	full := b.fullRepo()
+	stores := []repo.StorageRepository{full}
+	if externalBackupPath == "" && full != b.storageRepo {
+		stores = append(stores, b.storageRepo)
+	}
+
+	var ts []string
+	for _, store := range stores {
+		vaults, err := store.List(dirType, externalBackupPath)
+		if errors.Is(err, repo.ErrNoVaults) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to list %s backup err: %w", dirType, err)
+		}
+		for i := len(vaults) - 1; i >= 0; i-- {
+			ok, err := b.backupSucceeded(ctx, filepath.Base(vaults[i].Folder))
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				ts = append(ts, strconv.FormatInt(vaults[i].TimeStamp, 10))
+				break
+			}
+		}
+	}
+	return ts, nil
 }
 
 func (b *BackupDaemon) resolveS3Client(storageName string) (utils.S3ClientRepository, error) {
@@ -232,35 +297,29 @@ func (b *BackupDaemon) GetBackupStats(ctx context.Context, vaultName string, ts 
 func (b *BackupDaemon) EnqueueBackup(ctx context.Context, request entity.BackupRequest) (entity.BackupResponse, error) {
 	dirType := repo.FULL
 	if len(request.DBs) > 0 && len(request.ExternalBackupPath) == 0 {
-		dirType = repo.GRANULAR
+		dirType = repo.ALL
 	}
 	var commonTS []string
 	var err error
 	if request.ProcType == INCREMENTAL {
-		if request.CustomVars == nil {
-			request.CustomVars = make(map[string]string)
-		}
-
-		if len(request.ExternalBackupPath) == 0 {
-			commonTS, err = b.storageRepo.ListVaultNames(true, repo.ALL, "")
-			if err != nil {
-				return entity.BackupResponse{}, fmt.Errorf("failed to list all backup err: %w", err)
-			}
-		} else {
-			commonTS, err = b.storageRepo.ListVaultNames(false, dirType, "")
-			if err != nil {
-				return entity.BackupResponse{}, fmt.Errorf("failed to list %s backup err: %w", dirType, err)
-			}
+		b.chainMu.Lock()
+		defer b.chainMu.Unlock()
+		commonTS, err = b.listIncrementalBaseTS(ctx, request.ExternalBackupPath, dirType)
+		if err != nil {
+			return entity.BackupResponse{}, err
 		}
 	}
 
-	// TODO change it can be done in sql
 	sort.Slice(commonTS, func(i, j int) bool {
-		return commonTS[i] > commonTS[j]
+		ti, _ := strconv.ParseInt(commonTS[i], 10, 64)
+		tj, _ := strconv.ParseInt(commonTS[j], 10, 64)
+		return ti > tj
 	})
 
 	if request.CustomVars == nil {
 		request.CustomVars = make(map[string]string)
+	} else if request.ProcType == INCREMENTAL {
+		request.CustomVars = maps.Clone(request.CustomVars)
 	}
 	if request.ProcType == INCREMENTAL && len(commonTS) == 0 {
 		return entity.BackupResponse{}, fmt.Errorf(
@@ -517,14 +576,93 @@ func (b *BackupDaemon) EnqueueEviction(ctx context.Context, _ entity.EvictReques
 	return b.executor.PerformEviction(ctx)
 }
 
+// SetIncrementalDaemon makes full backup deletion also delete the incrementals that depend on it.
+func (b *BackupDaemon) SetIncrementalDaemon(incremental *BackupDaemon) {
+	b.incremental = incremental
+}
+
+
+func (b *BackupDaemon) nextFullTS(ctx context.Context, ts int64) (int64, error) {
+	vaults, err := b.storageRepo.List(repo.FULL, "")
+	if err != nil && !errors.Is(err, repo.ErrNoVaults) {
+		return 0, fmt.Errorf("failed to list full backups: %w", err)
+	}
+	for _, v := range vaults {
+		if v.TimeStamp <= ts {
+			continue
+		}
+		ok, err := b.backupSucceeded(ctx, filepath.Base(v.Folder))
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			return v.TimeStamp, nil
+		}
+	}
+	return 0, nil
+}
+
+func (b *BackupDaemon) removeDependents(ctx context.Context, fromTS, toTS int64) error {
+	vaults, err := b.storageRepo.List(repo.ALL, "")
+	if err != nil && !errors.Is(err, repo.ErrNoVaults) {
+		return fmt.Errorf("failed to list incremental backups: %w", err)
+	}
+	var chain []entity.Vault
+	for _, v := range vaults {
+		if v.TimeStamp <= fromTS || (toTS > 0 && v.TimeStamp >= toTS) {
+			continue
+		}
+		id := filepath.Base(v.Folder)
+		if !v.IsEvictable {
+			return fmt.Errorf("incremental backup %s is protected: %w", id, ErrVaultLocked)
+		}
+		job, err := b.dbRepo.SelectEverything(ctx, id)
+		if err != nil && !errors.Is(err, repo.ErrNotFound) {
+			return fmt.Errorf("failed to check incremental backup %s: %w", id, err)
+		}
+		if job.Status == "Queued" || job.Status == "Processing" {
+			return fmt.Errorf("incremental backup %s is active: %w", id, ErrVaultLocked)
+		}
+		chain = append(chain, v)
+	}
+	for _, v := range chain {
+		if err := b.EvictVault(ctx, v); err != nil {
+			return fmt.Errorf("failed to remove incremental backup %s: %w", filepath.Base(v.Folder), err)
+		}
+	}
+	return nil
+}
+
 func (b *BackupDaemon) RemoveBackup(ctx context.Context, request entity.EvictByVaultRequest) error {
 	vaultObject := b.storageRepo.GetVault(request.Vault, false, "", "", false)
 	if vaultObject.Folder == "" {
 		return fmt.Errorf("backup vault %s not found in storage: %w", request.Vault, ErrVaultNotFound)
 	}
+	return b.EvictVault(ctx, vaultObject)
+}
 
+// EvictVault is shared by explicit deletion and policy-based retention.
+func (b *BackupDaemon) EvictVault(ctx context.Context, vaultObject entity.Vault) error {
+	id := filepath.Base(vaultObject.Folder)
 	if vaultObject.IsLocked {
-		return fmt.Errorf("backup vault %s is locked: %w", request.Vault, ErrVaultLocked)
+		return fmt.Errorf("backup vault %s is locked: %w", id, ErrVaultLocked)
+	}
+	if b.incremental != nil && !vaultObject.IsGranular {
+		succeeded, err := b.backupSucceeded(ctx, id)
+		if err != nil {
+			return err
+		}
+		if succeeded {
+			nextTS, err := b.nextFullTS(ctx, vaultObject.TimeStamp)
+			if err != nil {
+				return err
+			}
+			b.incremental.chainMu.Lock()
+			defer b.incremental.chainMu.Unlock()
+			if err := b.incremental.removeDependents(ctx, vaultObject.TimeStamp, nextTS); err != nil {
+				return err
+			}
+		}
 	}
 
 	if b.s3Enable {
@@ -540,7 +678,7 @@ func (b *BackupDaemon) RemoveBackup(ctx context.Context, request entity.EvictByV
 	if err := b.storageRepo.Evict(vaultObject.Folder); err != nil {
 		return fmt.Errorf("failed to evict backup err: %w", err)
 	}
-	if err := b.dbRepo.RemoveVault(ctx, request.Vault); err != nil && !errors.Is(err, repo.ErrNoVaults) {
+	if err := b.dbRepo.RemoveVault(ctx, id); err != nil && !errors.Is(err, repo.ErrNoVaults) {
 		return fmt.Errorf("failed to remove backup from database err: %w", err)
 	}
 

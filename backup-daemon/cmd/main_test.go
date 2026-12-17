@@ -6,6 +6,30 @@ import (
 	"testing"
 )
 
+func TestLoadConfigIncrementalSchedule(t *testing.T) {
+	args := os.Args
+	os.Args = args[:1] // flags.Parse must not see go test flags.
+	t.Cleanup(func() { os.Args = args })
+	t.Setenv("BACKUP_DAEMON_CONFIG", "../../backup-daemon.conf")
+	t.Setenv("INC_BACKUP_SCHEDULE", "*/7 * * * *")
+
+	for _, tc := range []struct{ enabled, override, want string }{
+		{"true", "", "*/7 * * * *"},
+		{"false", "", ""},
+		{"true", "*/3 * * * *", "*/3 * * * *"},
+	} {
+		t.Setenv("ENABLE_INCREMENTAL", tc.enabled)
+		t.Setenv("INCREMENTAL_SCHEDULE", tc.override)
+		cfg, _, err := loadConfig(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IncrementalSchedule != tc.want {
+			t.Errorf("enabled=%s override=%q: got %q, want %q", tc.enabled, tc.override, cfg.IncrementalSchedule, tc.want)
+		}
+	}
+}
+
 func writeAliasesFile(t *testing.T, dir string, contents string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, S3AliasesFile), []byte(contents), 0o644); err != nil {

@@ -222,6 +222,9 @@ func loadConfig(log *logger.StructuredLogger) (fullCfg config.Config, incrCfg co
 	if conf != nil {
 		fullCfg = fetchConfig(conf, "")
 		incrCfg = fetchConfig(conf, Incremental)
+		if fullCfg.IncrementalSchedule == "" && strings.EqualFold(getConfiguredString(conf, "incremental_enabled"), "true") {
+			fullCfg.IncrementalSchedule = incrCfg.Schedule
+		}
 		return fullCfg, incrCfg, nil
 	}
 

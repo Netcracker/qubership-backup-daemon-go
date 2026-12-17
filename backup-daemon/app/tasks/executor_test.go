@@ -658,7 +658,18 @@ func TestExecutor_processCmd(t *testing.T) {
 		want    []string
 		wantErr bool
 	}{
-		// TODO: Add test cases.
+		{
+			name:   "built-in incremental timestamp without custom_vars",
+			fields: fields{logger: zap.NewNop().Sugar()},
+			args:   args{cmdTemplate: "backup --since {{.start_ts}}", customVariables: map[string]string{"start_ts": "1735862400000"}},
+			want:   []string{"backup", "--since", "1735862400000"},
+		},
+		{
+			name:   "explicit start_ts custom variable retains its flag",
+			fields: fields{logger: zap.NewNop().Sugar(), customVars: map[string]string{"start_ts": ""}},
+			args:   args{cmdTemplate: "backup {{.start_ts}}", customVariables: map[string]string{"start_ts": "1735862400000"}},
+			want:   []string{"backup", "-start_ts", "1735862400000"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
