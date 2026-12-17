@@ -98,6 +98,80 @@ func TestFullBackupDeletion(t *testing.T) {
 	}
 }
 
+func TestFullBackupDeletion_RemovesNewestIncrementalFirst(t *testing.T) {
+	for _, mode := range []string{"manual", "retention"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			root := t.TempDir()
+			conn, err := db.NewConnection(filepath.Join(root, "jobs.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			jobs := repo.NewDBRepo(conn)
+			log := zap.NewNop().Sugar()
+
+			evictLog := filepath.Join(root, "evict.log")
+			script := filepath.Join(root, "evict.sh")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\nbasename \"$1\" >> "+evictLog+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			full := repo.NewStorageRepo(filepath.Join(root, "full"), "", "", false)
+			inc := repo.NewStorageRepo(filepath.Join(root, "inc"), "", "", false)
+			evictCmd := script + " {{.data_folder}}"
+			fullExec, err := tasks.NewExecutor(evictCmd, "", "", "", nil, "", "", full, jobs, "1/delete", "", log, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			incExec, err := tasks.NewExecutor(evictCmd, "", "", "", nil, "", "", inc, jobs, "", "", log, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			daemon := NewBackupDaemon(full, jobs, nil, nil, fullExec, false, log)
+			daemon.SetIncrementalDaemon(NewIncrementalBackupDaemon(inc, full, jobs, nil, nil, incExec, false, log))
+			fullExec.SetVaultRemover(daemon.EvictVault)
+
+			vaults := []struct {
+				id    string
+				store repo.StorageRepository
+			}{
+				{"20250101T000000", full},
+				{"20250101T010000", inc},
+				{"20250101T020000", inc},
+				{"20250101T030000", inc},
+				{"20250102T000000", full},
+			}
+			for _, v := range vaults {
+				if _, err := v.store.OpenVault(v.id, true, false, false, false, "", "", ""); err != nil {
+					t.Fatal(err)
+				}
+				if err := jobs.UpdateJob(ctx, entity.Job{TaskID: v.id, Vault: v.id, Status: "Successful"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if mode == "retention" {
+				err = fullExec.PerformEviction(ctx)
+			} else {
+				err = daemon.RemoveBackup(ctx, entity.EvictByVaultRequest{Vault: "20250101T000000"})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := os.ReadFile(evictLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "20250101T030000\n20250101T020000\n20250101T010000\n20250101T000000\n"
+			if string(got) != want {
+				t.Fatalf("unexpected deletion order:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+}
+
 func TestFullBackupDeletion_UnsuccessfulFullIsNotABoundary(t *testing.T) {
 	const (
 		before = "20241231T010000"

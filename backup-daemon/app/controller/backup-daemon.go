@@ -625,6 +625,10 @@ func (b *BackupDaemon) removeDependents(ctx context.Context, fromTS, toTS int64)
 		}
 		chain = append(chain, v)
 	}
+	// An incremental can only be deleted after the newer incrementals based on it.
+	sort.Slice(chain, func(i, j int) bool {
+		return chain[i].TimeStamp > chain[j].TimeStamp
+	})
 	for _, v := range chain {
 		if err := b.EvictVault(ctx, v); err != nil {
 			return fmt.Errorf("failed to remove incremental backup %s: %w", filepath.Base(v.Folder), err)

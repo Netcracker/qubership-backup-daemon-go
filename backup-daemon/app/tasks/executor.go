@@ -549,6 +549,10 @@ func (e *Executor) PerformEviction(ctx context.Context) error {
 		return nil
 	}
 
+	// An incremental can only be deleted after the newer incrementals based on it.
+	sort.Slice(obsoleteVaults, func(i, j int) bool {
+		return obsoleteVaults[i].TimeStamp > obsoleteVaults[j].TimeStamp
+	})
 	for _, obsoleteVault := range obsoleteVaults {
 		if e.removeVault != nil {
 			if err := e.removeVault(ctx, obsoleteVault); err != nil {
