@@ -28,5 +28,5 @@ jobs:
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7.0.1
         with:
-          version: v2.10.1
+          version: v2.16.0
           working-directory: backup-daemon
